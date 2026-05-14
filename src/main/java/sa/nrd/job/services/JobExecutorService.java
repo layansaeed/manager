@@ -6,7 +6,11 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
 import sa.nrd.job.constants.ExecutionStatus;
-import sa.nrd.job.entities.manage.*;
+import sa.nrd.job.entities.manage.JobDetails;
+import sa.nrd.job.entities.manage.JobExecutionAudit;
+import sa.nrd.job.entities.manage.JobExecutionEntity;
+import sa.nrd.job.entities.manage.JobServerDetails;
+import sa.nrd.job.entities.manage.PendingJobRange;
 import sa.nrd.job.services.manage.JobExecutionAuditService;
 import sa.nrd.job.services.manage.JobExecutionService;
 
@@ -14,11 +18,8 @@ import java.net.URI;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 import java.util.Queue;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 @Service
@@ -30,22 +31,12 @@ public class JobExecutorService {
     private final JobExecutionAuditService auditService;
     private final BeneficiaryService beneficiaryService;
     private final JobExecutionService executionService;
-//represents one job with one beneficiary range that will later
-// be converted to an audit and execution record when a server "free-not direct" and takes it.
-    private final Queue<PendingJobRange> pendingJobRanges = new ConcurrentLinkedQueue<>();
-
-    //sync at server level
-    //prevent sending two executions to the same server at the same time.
-    //cus: two threads could check “server is free” at nearly the same time.
-    private final Set<String> activeServers = ConcurrentHashMap.newKeySet();
 
     /**
-     * Keeps which execution is currently running on which server.
-     * This is used when Executor calls Manager callback after finishing.
+     * Stores pending job ranges until an available executor server takes them.
+     * Each item represents one job and one beneficiary range.
      */
-  //  private final Map<Long, JobServerDetails> activeExecutionServers = new ConcurrentHashMap<>();
-
-
+    private final Queue<PendingJobRange> pendingJobRanges = new ConcurrentLinkedQueue<>();
 
     public JobExecutorService(JobExecutionAuditService auditService,
                               BeneficiaryService beneficiaryService,
@@ -56,11 +47,10 @@ public class JobExecutorService {
     }
 
     /**
-     * Creates pending jobs and starts dispatching them to available servers.
-     * volatile = make latest variable value visible between threads.
-     * dispatch = send work/request/executionId to a server/service.
-     * @param jobs jobs to execute
-     * @param servers available executor servers
+     * Creates pending job ranges and starts dispatching them to available executor servers.
+     *
+     * @param jobs jobs that should be executed
+     * @param servers executor servers that can receive executions
      */
     public void dispatchJobsToServers(List<JobDetails> jobs, List<JobServerDetails> servers) {
         if (jobs == null || jobs.isEmpty()) {
@@ -73,22 +63,9 @@ public class JobExecutorService {
             return;
         }
 
-        //compare original servers with refreshed servers later
-        //refreshedAvailableServers vs currentDispatchServers
-        //This does not yet add new servers during processing.
-       // this.currentDispatchServers = List.copyOf(servers);
-
-        if (!pendingJobRanges.isEmpty() || !activeServers.isEmpty()) {
-            logger.warn("Another dispatch is already running. Pending jobs={}, active servers={}",
-                    pendingJobRanges.size(),
-                    activeServers.size());
+        if (isAnotherDispatchRunning(servers)) {
             return;
         }
-
-        /**
-         * Stores the available servers received from JobSchedulerService at the start of dispatch.
-         */
-
 
         jobs.sort(Comparator.comparingInt(job ->
                 job.getPriority() == null ? Integer.MAX_VALUE : job.getPriority()
@@ -103,21 +80,42 @@ public class JobExecutorService {
 
         int chunkSize = (int) Math.ceil((double) totalBeneficiaries / servers.size());
 
-        logger.info("Total beneficiaries = {}, chunk per server = {}", totalBeneficiaries, chunkSize);
+        logger.info("Total beneficiaries={}, chunk per server={}", totalBeneficiaries, chunkSize);
 
-        //Prepare all pending jobs in memory.
         preparePendingJobs(jobs, servers, totalBeneficiaries, chunkSize);
-
-        //Loop over available servers
         dispatchNextForAllServers(servers);
     }
 
     /**
-     * Prepares pending work in memory using dynamic range based on server count.
-     * @param jobs jobs to execute
-     * @param servers available executor servers
-     * @param totalBeneficiaries total beneficiaries count
-     * @param chunkSize chunk size per server
+     * Checks whether a dispatch is already running.
+     * Pending ranges mean there is still work waiting in memory.
+     * Busy servers mean executions are still running according to the audit status.
+     *
+     * @param servers executor servers to check
+     * @return true if another dispatch is still running
+     */
+    private boolean isAnotherDispatchRunning(List<JobServerDetails> servers) {
+        List<JobServerDetails> freeServers = auditService.filterOutProcessingServers(servers);
+        int busyServersCount = servers.size() - freeServers.size();
+
+        if (!pendingJobRanges.isEmpty() || busyServersCount > 0) {
+            logger.warn("Another dispatch is already running. Pending jobs={}, busy servers={}",
+                    pendingJobRanges.size(),
+                    busyServersCount);
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Prepares pending job ranges in memory.
+     * Beneficiaries are split by server count, then every job is added for each range.
+     *
+     * @param jobs jobs that should be executed
+     * @param servers executor servers used to calculate ranges
+     * @param totalBeneficiaries total number of beneficiaries
+     * @param chunkSize number of beneficiaries per range
      */
     private void preparePendingJobs(List<JobDetails> jobs,
                                     List<JobServerDetails> servers,
@@ -146,12 +144,11 @@ public class JobExecutorService {
         logger.info("Total pending jobs prepared={}", pendingJobRanges.size());
     }
 
-
     /**
-     * Sends one pending job to each available server.
-     *Then Manager loops over the available servers.
-     * Each server takes one pending job from the global queue
-     * @param servers available executor servers
+     * Starts dispatching work to all provided servers.
+     * Each server tries to take one pending job range from the shared queue.
+     *
+     * @param servers executor servers that can receive executions
      */
     private void dispatchNextForAllServers(List<JobServerDetails> servers) {
         for (JobServerDetails server : servers) {
@@ -160,86 +157,49 @@ public class JobExecutorService {
     }
 
     /**
-     * Sends the next pending job to the given server if the server is free.
-     * For each server:
-     *    - take one pending job
-     *    - create audit
-     *    - create executionId
-     *    - start async request to Executor
-     * @param server executor server
+     * Sends the next pending job range to the given server if the server is free.
+     * The manager creates the audit and execution records before submitting the execution id.
+     * If the HTTP submission fails, the audit is marked as failed and the same server tries the next pending job.
+     *
+     * @param server executor server that should receive the next execution
      */
     private void dispatchNextForServer(JobServerDetails server) {
         String serverName = server.getServerName();
-//
-//        //here if we not cleanup the same server will blocked and No next execution will be sent to that server.
-//        if (!activeServers.add(serverName)) {
-//            logger.info("Server {} already has active execution", serverName);
-//            return;
-//        }
 
-        List<JobServerDetails> freeServers =
-                auditService.filterOutProcessingServers(List.of(server));
+        List<JobServerDetails> freeServers = auditService.filterOutProcessingServers(List.of(server));
 
         if (freeServers.isEmpty()) {
-            logger.info("Server {} is busy based on audit status", server.getServerName());
+            logger.info("Server {} is busy based on audit status", serverName);
             return;
         }
 
-        //Take first item from queue and remove it- > range 0 - 3334 So DB will show:
-        //range 0 - 3334 = FAILED
-        //range 3334 - 6668 = next one to try
-        //instead of BatchRequest, use Queue<PendingJob>
         PendingJobRange pendingJobRange = pendingJobRanges.poll();
 
         if (pendingJobRange == null) {
-            logger.info("No pending jobs found for server={}", server.getServerName());
+            logger.info("No pending jobs found for server={}", serverName);
             return;
         }
-//        if (pendingJobRange == null) {
-//            activeServers.remove(serverName);
-//            logger.info("No pending jobs found for server={}", serverName);
-//            return;
-//        }
 
-        //Manager already created DB records Before sending to Executor
         JobExecutionAudit audit = createAudit(pendingJobRange, server);
         JobExecutionEntity execution = createExecution(pendingJobRange, server, audit);
 
-        //Manager marks this server/execution as active in memory
-        //activeExecutionServers.put(execution.getExecutionId(), server);
-
-        //then send request (2 cases)
-        /*
-         * Important:
-         * This async call only sends the executionId to Executor.
-         * It does NOT mean the execution is finished.
-         * The server will be released only when Executor calls the Manager callback.
-         * HTTP call fails -> Executor will not process job & not call callback.
-         */
         CompletableFuture.runAsync(() -> sendExecutionIdToExecutor(execution))
-                //manual cleanup -> Manager had already marked them as active in memory
-                //but is case failure we should remove cus Manager will keep thinking:
-                //SRV_01_01 is still busy
-                //executionId 300 is still running
                 .whenComplete((result, exception) -> {
                     if (exception != null) {
-                      //  activeExecutionServers.remove(execution.getExecutionId());
-                      //  activeServers.remove(serverName);
-
                         logger.error("Failed to submit executionId={} to server={}",
                                 execution.getExecutionId(),
                                 serverName,
                                 exception);
-                        //Manager may send the next pending job to the same server
-                       dispatchNextForServer(server);
+
+                        dispatchNextForServer(server);
                     }
                 });
     }
 
     /**
-     * Creates one audit record for the selected server.
+     * Creates an audit record for the selected job range and server.
      *
-     * @param pendingJobRange pending job data
+     * @param pendingJobRange selected pending job range
      * @param server selected executor server
      * @return saved audit record
      */
@@ -255,9 +215,9 @@ public class JobExecutorService {
     }
 
     /**
-     * Creates one execution record for the selected server.
+     * Creates an execution record linked to the selected audit record.
      *
-     * @param pendingJobRange pending job data
+     * @param pendingJobRange selected pending job range
      * @param server selected executor server
      * @param audit related audit record
      * @return saved execution entity
@@ -277,8 +237,12 @@ public class JobExecutorService {
     }
 
     /**
-     * Sends one execution id to the Executor project.
-     * @param execution execution entity
+     * Sends the execution id to the executor project.
+     * This call only submits the execution id; it does not mean the job finished.
+     * The executor releases the server by calling the manager callback after real processing is finished.
+     * If submission fails, the audit is marked as failed and the exception is rethrown to the CompletableFuture.
+     *
+     * @param execution execution entity that should be submitted
      */
     private void sendExecutionIdToExecutor(JobExecutionEntity execution) {
         JobServerDetails server = execution.getServer();
@@ -295,8 +259,6 @@ public class JobExecutorService {
             logger.info("ExecutionId={} submitted to server={}. Waiting for Executor callback.",
                     executionId,
                     server.getServerName());
-            //Then throw ex; sends the error back to the CompletableFuture
-            //then CompletableFuture goes to whenComplete
         } catch (Exception ex) {
             logger.error("Error submitting executionId={} to server={}: {}",
                     executionId,
@@ -313,13 +275,13 @@ public class JobExecutorService {
     }
 
     /**
-     * Called by Manager callback controller when Executor finishes real processing.
+     * Handles the callback received from the executor when real processing is finished.
+     * After the server finishes its current execution, the manager tries to dispatch the next pending job to it.
      *
-     * @param executionId finished execution identifier
+     * @param executionId finished execution id
      */
     public void handleExecutionFinished(Long executionId) {
         JobExecutionEntity execution = executionService.getById(executionId);
-
         JobExecutionAudit audit = execution.getAudit();
 
         if (audit == null) {
@@ -336,24 +298,19 @@ public class JobExecutorService {
             return;
         }
 
-        String serverName = server.getServerName();
-
-        activeServers.remove(serverName);
-
         logger.info("ExecutionId={} finished on server={}. Dispatching next pending job if exists.",
                 executionId,
-                serverName);
+                server.getServerName());
 
         dispatchNextForServer(server);
     }
 
-
     /**
-     * Builds Executor URI for one execution id.
+     * Builds the executor API URI for the given execution id.
      *
-     * @param server executor server
-     * @param executionId execution identifier
-     * @return executor URI
+     * @param server executor server details
+     * @param executionId execution id to submit
+     * @return executor endpoint URI
      */
     private URI buildJobExecutorUri(JobServerDetails server, Long executionId) {
         return UriComponentsBuilder.newInstance()
