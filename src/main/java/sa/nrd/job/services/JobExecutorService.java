@@ -35,6 +35,11 @@ public class JobExecutorService {
     /**
      * Stores pending job ranges until an available executor server takes them.
      * Each item represents one job and one beneficiary range.
+     * ex:
+     * HRSD 0 - 2500
+     * HRSD 2500 - 5000
+     * .
+     * .
      */
     private final Queue<PendingJobRange> pendingJobRanges = new ConcurrentLinkedQueue<>();
 
@@ -67,6 +72,7 @@ public class JobExecutorService {
             return;
         }
 
+        //add null priority at end
         jobs.sort(Comparator.comparingInt(job ->
                 job.getPriority() == null ? Integer.MAX_VALUE : job.getPriority()
         ));
@@ -110,7 +116,7 @@ public class JobExecutorService {
 
     /**
      * Prepares pending job ranges in memory.
-     * Beneficiaries are split by server count, then every job is added for each range.
+     *range chunk= Beneficiaries are split by server count, then every job is added for each range.
      *
      * @param jobs jobs that should be executed
      * @param servers executor servers used to calculate ranges
