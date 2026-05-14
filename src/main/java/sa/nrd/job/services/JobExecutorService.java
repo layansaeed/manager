@@ -45,23 +45,7 @@ public class JobExecutorService {
      */
   //  private final Map<Long, JobServerDetails> activeExecutionServers = new ConcurrentHashMap<>();
 
-    /**
-     * If one thread updates this variable, other threads will see the latest value immediately
-     * Because your code uses async/background threads:
-     * CompletableFuture.runAsync(...)
-     * and callback API requests may run on different threads,
-     * volatile helps make sure all threads see the newest value of: currentDispatchServers
-     *
-     * Without volatile, this could happen:
-     * Thread 1 updates currentDispatchServers
-     * Thread 2 reads old value
-     *
-     * With volatile:
-     * Thread 1 updates currentDispatchServers
-     * Thread 2 reads latest value
-     */
 
-   // private volatile List<JobServerDetails> currentDispatchServers = List.of();
 
     public JobExecutorService(JobExecutionAuditService auditService,
                               BeneficiaryService beneficiaryService,
