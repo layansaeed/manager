@@ -6,7 +6,6 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import sa.nrd.job.services.JobExecutorService;
-import sa.nrd.job.services.JobExecutorService1;
 
 @RestController
 @RequestMapping("/v1/job-manager")
