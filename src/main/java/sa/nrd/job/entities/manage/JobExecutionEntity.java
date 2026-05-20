@@ -3,11 +3,15 @@ package sa.nrd.job.entities.manage;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
+import lombok.Setter;
 
 @Entity
 @Table(name = "JOB_EXECUTION", schema = "EXT")
 @Getter
+@Setter
 @NoArgsConstructor
+
+
 public class JobExecutionEntity {
 
     @Id

@@ -95,7 +95,16 @@ public class JobServerServiceImp implements JobServerDetailsService {
     }
 
 
-
+    @Override
+    public JobServerDetails getByPortNumber(Integer portNumber) {
+        return serverDetailsRepository.findByPortNumber(portNumber)
+                .orElseThrow(() -> new IllegalArgumentException("Server not found for port: " + portNumber));
+    }
+    @Override
+    public JobServerDetails getByServerName(String serverName) {
+        return serverDetailsRepository.findByServerName(serverName)
+                .orElseThrow(() -> new IllegalArgumentException("Server not found: " + serverName));
+    }
    /* @Override
     public void updateServerStatus(JobServerDetails server, ExecutionStatus status) {
         logger.info("Updating server [{}] [{}:{}] to status [{}] ", server.getServerName(),server.getIpAddress() ,server.getPortNumber(), status);

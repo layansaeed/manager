@@ -5,6 +5,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
+import sa.nrd.job.constants.JobInstanceMode;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -36,6 +37,10 @@ public class JobDetails {
 
     @Column(name = "TEMP_TABLE")
     private String tempTable;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "INSTANCE_MODE", nullable = false)
+    private JobInstanceMode instanceMode = JobInstanceMode.MAX;
 
     @Column(name = "PRIORITY")
     private Integer priority;

@@ -82,8 +82,8 @@ public class JobSchedulerService {
 
         //-> /alive is called here
         //RETURN live instance
-        List<JobServerDetails> servers = serverService.getReadySources();
-        if (servers.isEmpty()) {
+        List<JobServerDetails> readyServers = serverService.getReadySources();
+        if (readyServers.isEmpty()) {
             logger.warn("No READY servers available for frequency {}", frequency.getFrequencyName());
             return;
         }
@@ -93,9 +93,9 @@ public class JobSchedulerService {
         // [JOB_EXECUTION_AUDIT] with status processing if yes remove it
         //get latest audit per server
         //return Available servers
-        List<JobServerDetails> availableServers = jobExecutionAuditService.filterOutProcessingServers(servers);
+        List<JobServerDetails> availableServers = jobExecutionAuditService.filterOutProcessingServers(readyServers);
         // Run all jobs in one batch per server
-        jobExecutorService.dispatchJobsToServers(jobs, availableServers);
+        jobExecutorService.dispatchJobsToServers(jobs, availableServers,readyServers);
     }
 
     private boolean isValidCron(String expression) {
