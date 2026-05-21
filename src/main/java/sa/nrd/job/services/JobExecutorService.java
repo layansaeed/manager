@@ -105,49 +105,6 @@ public class JobExecutorService {
         }
     }
 
-    /**
-     * Creates audit and execution records, then stores generated execution ids in one global queue.
-     * Beneficiaries are split by server count, then every job creates one execution id for each range.
-     *
-     * @param jobs jobs that should be executed
-     * @param servers executor servers used to calculate ranges
-     * @param totalBeneficiaries total number of beneficiaries
-     * @param chunkSize number of beneficiaries per range
-     */
-//    private void preparePendingExecutions(List<JobDetails> jobs,
-//                                          List<JobServerDetails> servers,
-//                                          int totalBeneficiaries,
-//                                          int chunkSize) {
-//
-//
-//        for (int i = 0; i < servers.size(); i++) {
-//            JobServerDetails initialServer = servers.get(i);
-//
-//            int start = i * chunkSize;
-//
-//            if (start >= totalBeneficiaries) {
-//                break;
-//            }
-//
-//            int end = Math.min(start + chunkSize, totalBeneficiaries);
-//
-//            for (JobDetails job : jobs) {
-//                JobExecutionAudit audit = createAudit(job, initialServer, start, end);
-//                JobExecutionEntity execution = createExecution(job, initialServer, start, end, audit);
-//
-//                pendingExecutionService.add(execution.getExecutionId());
-//
-//                logger.info("Prepared executionId={}, jobName={}, initialServer={}, range={} - {}",
-//                        execution.getExecutionId(),
-//                        job.getJobName(),
-//                        initialServer.getServerName(),
-//                        start,
-//                        end);
-//            }
-//        }
-//
-//        logger.info("Total pending execution ids stored in DB={}", pendingExecutionService.count());
-//    }
 
     /**
      * Prepares execution ids based on each job instance mode.
@@ -316,7 +273,7 @@ public class JobExecutorService {
 
                         // IMPORTANT:
                         // Do not keep polling all pending ids if server submission failed.
-                        // Otherwise 246, 247, 248 will all be removed and fail.
+                        // cus other pending execution ids will all be removed and fail.
                         // dispatchNextForServer(server);
 
                     }
