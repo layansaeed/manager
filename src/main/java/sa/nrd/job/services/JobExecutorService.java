@@ -12,14 +12,11 @@ import sa.nrd.job.services.manage.JobExecutionAuditService;
 import sa.nrd.job.services.manage.JobExecutionService;
 import sa.nrd.job.services.manage.JobPendingExecutionService;
 import sa.nrd.job.services.manage.JobServerDetailsService;
-
 import java.net.URI;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
 
 @Service
 public class JobExecutorService {
