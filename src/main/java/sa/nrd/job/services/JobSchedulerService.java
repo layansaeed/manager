@@ -74,30 +74,37 @@ public class JobSchedulerService {
 
     private void runFrequencyGroup(JobFrequency frequency) {
         logger.info("Running jobs for frequency {}", frequency.getFrequencyName());
+
         List<JobDetails> jobs = jobDetailsService.findByFrequency(frequency.getFrequencyName());
         if (jobs.isEmpty()) {
             logger.info("No jobs found for frequency {}", frequency.getFrequencyName());
             return;
         }
 
-        //-> /alive is called here
-        //RETURN live instance
-        List<JobServerDetails> readyServers = serverService.getReadySources();
-        if (readyServers.isEmpty()) {
-            logger.warn("No READY servers available for frequency {}", frequency.getFrequencyName());
+        /*
+         * Alive servers:
+         * Servers marked available in DB and responding to /alive.
+         */
+        List<JobServerDetails> aliveServers = serverService.getReadySources();
+        if (aliveServers.isEmpty()) {
+            logger.warn("No alive Executor servers available for frequency {}", frequency.getFrequencyName());
             return;
         }
 
-        //Busy-server check is called here
-        //now after retrieve the live instances check if any of them exist in table
-        // [JOB_EXECUTION_AUDIT] with status processing if yes remove it
-        //get latest audit per server
-        //return Available servers
-        List<JobServerDetails> availableServers = jobExecutionAuditService.filterOutProcessingServers(readyServers);
-        // Run all jobs in one batch per server
-        jobExecutorService.dispatchJobsToServers(jobs, availableServers,readyServers);
-    }
+        /*
+         * Not-busy servers:
+         * Alive servers after removing servers that are currently PREPARING or PROCESSING.
+         */
+        List<JobServerDetails> notBusyServers =
+                jobExecutionAuditService.filterOutProcessingServers(aliveServers);
 
+        /*
+         * Send both lists to JobExecutorService:
+         * notBusyServers -> used for immediate dispatch.
+         * aliveServers -> used to create pending execution if all alive servers are busy.
+         */
+        jobExecutorService.dispatchJobsToServers(jobs, notBusyServers, aliveServers);
+    }
     private boolean isValidCron(String expression) {
         try {
             CronExpression.parse(expression);

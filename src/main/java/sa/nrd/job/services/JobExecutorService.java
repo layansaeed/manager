@@ -13,7 +13,6 @@ import sa.nrd.job.services.manage.JobExecutionService;
 import sa.nrd.job.services.manage.JobPendingExecutionService;
 import sa.nrd.job.services.manage.JobServerDetailsService;
 import java.net.URI;
-import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -50,31 +49,35 @@ public class JobExecutorService {
     /**
      * Creates execution records and starts dispatching them to executor servers.
      *
-     * If free servers exist, executions are prepared and submitted immediately.
-     * If no free servers exist but there are alive busy servers, one full-range execution
+     * If notBusy servers exist, executions are prepared and submitted immediately.
+     * there are alive busy servers -> one full-range execution
      * is prepared and kept in the queue until a server finishes and calls callback.
      *
      * @param jobs jobs that should be executed
-     * @param availableServers free executor servers
+     * @param notBusyServers notBusy executor servers
      * @param aliveServers alive executor servers, even if currently busy
      */
     public void dispatchJobsToServers(List<JobDetails> jobs,
-                                      List<JobServerDetails> availableServers,
+                                      List<JobServerDetails> notBusyServers,
                                       List<JobServerDetails> aliveServers) {
-        if (jobs == null || jobs.isEmpty()) {
-            logger.warn("No jobs available at {}", Instant.now());
-            return;
-        }
 
-        boolean hasFreeServers = availableServers != null && !availableServers.isEmpty(); //no busy
+        boolean hasJobs = jobs != null && !jobs.isEmpty();
         boolean hasAliveServers = aliveServers != null && !aliveServers.isEmpty();
 
-        if (!hasFreeServers && !hasAliveServers) {
-            logger.warn("No alive servers available at {}", Instant.now());
+        if (!hasJobs || !hasAliveServers) {
+            logger.warn("Dispatch stopped because no jobs or no alive Executor servers are available. jobsCount={}, aliveServersCount={}",
+                    jobs == null ? 0 : jobs.size(),
+                    aliveServers == null ? 0 : aliveServers.size());
             return;
         }
 
-        //priority
+        /*
+         * notBusyServers means:
+         * servers that are alive and not currently running another execution.
+         */
+        boolean hasNotBusyServers = notBusyServers != null && !notBusyServers.isEmpty();
+
+        // priority
         jobs.sort(Comparator.comparingInt(job ->
                 job.getPriority() == null ? Integer.MAX_VALUE : job.getPriority()
         ));
@@ -86,93 +89,50 @@ public class JobExecutorService {
             return;
         }
 
-        boolean dispatchNow = hasFreeServers;
-        preparePendingExecutions(
-                jobs,
-                availableServers,
-                aliveServers,
-                totalBeneficiaries,
-                hasFreeServers
-        );
-
-        if (dispatchNow) {
-            dispatchNextForAllServers(availableServers);
+        if (hasNotBusyServers) {
+            /*
+             * Not-busy server exists:
+             * Create execution -> assign to server -> send directly to Executor.
+             * Do not store in pending table.
+             */
+            createAndSubmitExecution(jobs, notBusyServers, totalBeneficiaries);
         } else {
-            logger.info("Execution ids queued for later. Waiting for Executor callback to dispatch.");
+            /*
+             * Alive servers exist, but none are not-busy.
+             * This means all alive servers are busy.
+             * Create execution and store it in pending DB table for later.
+             */
+            createPendingExecutions(jobs, aliveServers, totalBeneficiaries);
+
+            logger.info("Execution ids queued for later. Waiting for Executor callback/server available.");
         }
+
     }
 
     /**
-     * Creates audit and execution records, then stores generated execution ids in one global queue.
-     * Beneficiaries are split by server count, then every job creates one execution id for each range.
-     *
-     * @param jobs jobs that should be executed
-     * @param servers executor servers used to calculate ranges
-     * @param totalBeneficiaries total number of beneficiaries
-     * @param chunkSize number of beneficiaries per range
-     */
-//    private void preparePendingExecutions(List<JobDetails> jobs,
-//                                          List<JobServerDetails> servers,
-//                                          int totalBeneficiaries,
-//                                          int chunkSize) {
-//
-//
-//        for (int i = 0; i < servers.size(); i++) {
-//            JobServerDetails initialServer = servers.get(i);
-//
-//            int start = i * chunkSize;
-//
-//            if (start >= totalBeneficiaries) {
-//                break;
-//            }
-//
-//            int end = Math.min(start + chunkSize, totalBeneficiaries);
-//
-//            for (JobDetails job : jobs) {
-//                JobExecutionAudit audit = createAudit(job, initialServer, start, end);
-//                JobExecutionEntity execution = createExecution(job, initialServer, start, end, audit);
-//
-//                pendingExecutionService.add(execution.getExecutionId());
-//
-//                logger.info("Prepared executionId={}, jobName={}, initialServer={}, range={} - {}",
-//                        execution.getExecutionId(),
-//                        job.getJobName(),
-//                        initialServer.getServerName(),
-//                        start,
-//                        end);
-//            }
-//        }
-//
-//        logger.info("Total pending execution ids stored in DB={}", pendingExecutionService.count());
-//    }
-
-    /**
-     * Prepares execution ids based on each job instance mode.
+     * Creates execution ids and dispatches them immediately when notBusy servers exist.
      *
      * MIN means the job runs on one server only.
      * MAX means the job runs on all available servers.
      *
-     * If no free server exists but there is an alive busy server,
-     * one full-range execution is prepared and kept pending until callback.
+     * In this case, execution ids are not stored in the pending DB table
+     * because they are submitted immediately.
+     *
+     *
      */
-    private void preparePendingExecutions(List<JobDetails> jobs,
-                                          List<JobServerDetails> availableServers,
-                                          List<JobServerDetails> aliveServers,
-                                          int totalBeneficiaries,
-                                          boolean hasFreeServers) {
+    private void createAndSubmitExecution(List<JobDetails> jobs,
+                                          List<JobServerDetails> notBusyServers,
+                                          int totalBeneficiaries) {
 
         for (JobDetails job : jobs) {
-            //range calculation now happens per job based on INSTANCE_MODE.
-            //In resolve method we check -> If free servers exist:
-
             JobInstanceMode instanceMode = getInstanceMode(job);
 
             List<JobServerDetails> serversForJob =
-                    resolveServersForJob(job, availableServers, aliveServers, hasFreeServers);
+                    resolveServersByInstanceMode(job, notBusyServers);
 
             int chunkSize = (int) Math.ceil((double) totalBeneficiaries / serversForJob.size());
 
-            logger.info("JobName={} will run using INSTANCE_MODE={} on {} server(s). TotalBeneficiaries={}, ChunkSize={}",
+            logger.info("JobName={} will run immediately using INSTANCE_MODE={} on {} server(s). TotalBeneficiaries={}, ChunkSize={}",
                     job.getJobName(),
                     instanceMode,
                     serversForJob.size(),
@@ -180,7 +140,7 @@ public class JobExecutorService {
                     chunkSize);
 
             for (int i = 0; i < serversForJob.size(); i++) {
-                JobServerDetails initialServer = serversForJob.get(i);
+                JobServerDetails server = serversForJob.get(i);
 
                 int start = i * chunkSize;
 
@@ -190,47 +150,66 @@ public class JobExecutorService {
 
                 int end = Math.min(start + chunkSize, totalBeneficiaries);
 
-                JobExecutionAudit audit = createAudit(job, initialServer, start, end);
-                JobExecutionEntity execution = createExecution(job, initialServer, start, end, audit);
+                //create execution
+                JobExecutionAudit audit = createAudit(job, server, start, end);
+                JobExecutionEntity execution = createExecution(job, server, start, end, audit);
 
-                pendingExecutionService.add(execution.getExecutionId());
-
-                logger.info("Prepared executionId={}, jobName={}, instanceMode={}, initialServer={}, range={} - {}",
+                logger.info("Prepared immediate executionId={}, jobName={}, instanceMode={}, server={}, range={} - {}",
                         execution.getExecutionId(),
                         job.getJobName(),
-                        getInstanceMode(job),
-                        initialServer.getServerName(),
+                        instanceMode,
+                        server.getServerName(),
                         start,
                         end);
+                //assign to server
+                submitExecutionToServer(execution, server);
             }
+        }
+    }
+
+    /**
+     * Creates execution ids and stores them in the pending DB table when Busy servers exist.
+     *
+     * This case does not use INSTANCE_MODE because there is Busy server now.
+     * One full-range execution is created and kept pending until callback/server available.
+     */
+    private void createPendingExecutions(List<JobDetails> jobs,
+                                                  List<JobServerDetails> aliveServers,
+                                                  int totalBeneficiaries) {
+
+        JobServerDetails referenceServer = aliveServers.get(0);
+
+        for (JobDetails job : jobs) {
+            int start = 0;
+            int end = totalBeneficiaries;
+
+            JobExecutionAudit audit = createAudit(job, referenceServer, start, end);
+            JobExecutionEntity execution = createExecution(job, referenceServer, start, end, audit);
+
+            pendingExecutionService.add(execution.getExecutionId());
+
+            logger.info("Prepared pending executionId={}, jobName={}, referenceServer={}, range={} - {}",
+                    execution.getExecutionId(),
+                    job.getJobName(),
+                    referenceServer.getServerName(),
+                    start,
+                    end);
         }
 
         logger.info("Total pending execution ids stored in DB={}", pendingExecutionService.count());
     }
 
     /**
-     * Decides how many servers should be used for the job.
+     * Decides how many available servers should be used for the job.
      *
-     * MIN uses one server.
+     * MIN uses one available server.
      * MAX uses all available servers.
      *
-     * If no free server exists, use one alive busy server only and wait for callback.
      */
-    private List<JobServerDetails> resolveServersForJob(JobDetails job,
-                                                        List<JobServerDetails> availableServers,
-                                                        List<JobServerDetails> aliveServers,
-                                                        boolean hasFreeServers) {
-//If there are no free servers but there is at least one alive busy server: ServersForJob.size() becomes 1.
-//INSTANCE_MODE feature only affects the case when there are free servers
-        if (!hasFreeServers) {
-            logger.info("No free servers found. JobName={} will be queued as full-range execution using one alive busy server={}",
-                    job.getJobName(),
-                    aliveServers.get(0).getServerName());
-
-            return List.of(aliveServers.get(0));
-        }
-
+    private List<JobServerDetails> resolveServersByInstanceMode(JobDetails job,
+                                                                 List<JobServerDetails> availableServers) {
         JobInstanceMode instanceMode = getInstanceMode(job);
+
 
         if (JobInstanceMode.MIN.equals(instanceMode)) {
             logger.info("JobName={} INSTANCE_MODE=MIN. Using one available server={}",
@@ -245,6 +224,42 @@ public class JobExecutorService {
                 availableServers.size());
 
         return availableServers;
+    }
+
+    /**
+     * Submits an execution id to the selected Executor server.
+     * Uses simple values before async to avoid lazy JPA issues.
+     *
+     * 2 usages : dispatchNextPendingExecution after (2 actions from executor) and create execution then send directly to server
+     *
+     */
+    private void submitExecutionToServer(JobExecutionEntity execution,
+                                         JobServerDetails server) {
+        //send directly to Executor
+        Long executionId = execution.getExecutionId();
+        Long auditId = execution.getAudit().getAuditId();
+
+        ExecutionSubmitRequest request = new ExecutionSubmitRequest(
+                executionId,
+                auditId,
+                server.getServerName(),
+                server.getIpAddress(),
+                server.getPortNumber()
+        );
+
+        logger.info("Assigned executionId={} to server={}", executionId, server.getServerName());
+
+        CompletableFuture.runAsync(() -> callExecutor(request))
+                .whenComplete((result, exception) -> {
+                    if (exception != null) {
+                        logger.error("Failed to submit executionId={} to server={}",
+                                executionId,
+                                server.getServerName(),
+                                exception);
+
+                        auditService.updateStatus(auditId, ExecutionStatus.FAILED);
+                    }
+                });
     }
 
     /**
@@ -263,20 +278,19 @@ public class JobExecutorService {
      *
      * @param servers executor servers that can receive executions
      */
-    private void dispatchNextForAllServers(List<JobServerDetails> servers) {
-        for (JobServerDetails server : servers) {
-            dispatchNextForServer(server);
-        }
-    }
+//    private void dispatchNextForAllServers(List<JobServerDetails> servers) {
+//        for (JobServerDetails server : servers) {
+//            dispatchNextPendingExecution(server);
+//        }
+//    }
 
     /**
      * Sends the next pending execution id to the given server.
-     * The execution id is taken from the global queue.
-     * Before sending it, Manager updates the execution and audit server in DB.
-     *
+     * This is used only for executions waiting in the pending DB table.
+     * 2 usages (executor available-> handleExecutorAvailable(...)/callback ->  handleExecutionFinished(...))
      * @param server executor server that should receive the next execution
      */
-    private void dispatchNextForServer(JobServerDetails server) {
+    private void dispatchNextPendingExecution(JobServerDetails server) {
         String serverName = server.getServerName();
 
         Long executionId = pendingExecutionService.poll();
@@ -288,36 +302,7 @@ public class JobExecutorService {
 
         JobExecutionEntity execution = executionService.assignServer(executionId, server);
 
-        Long auditId = execution.getAudit().getAuditId();
-
-        ExecutionSubmitRequest request = new ExecutionSubmitRequest(
-                executionId,
-                auditId,
-                server.getServerName(),
-                server.getIpAddress(),
-                server.getPortNumber()
-        );
-
-        logger.info("Assigned executionId={} to server={}", executionId, serverName);
-
-
-        CompletableFuture.runAsync(() -> sendExecutionIdToExecutor(request))
-                .whenComplete((result, exception) -> {
-                    if (exception != null) {
-                        logger.error("Failed to submit executionId={} to server={}",
-                                executionId,
-                                serverName,
-                                exception);
-         //error happens before the HTTP request reaches Executor so also update status here
-                        auditService.updateStatus(auditId, ExecutionStatus.FAILED);
-
-                        // IMPORTANT:
-                        // Do not keep polling all pending ids if server submission failed.
-                        // Otherwise 246, 247, 248 will all be removed and fail.
-                        // dispatchNextForServer(server);
-
-                    }
-                });
+        submitExecutionToServer(execution, server);
     }
 
     /**
@@ -375,8 +360,10 @@ public class JobExecutorService {
      * If submission fails, the audit is marked as failed and the exception is rethrown to the CompletableFuture.
      *
      * @param request ExecutionSubmitRequest that should be submitted
+     *
+     *
      */
-    private void sendExecutionIdToExecutor(ExecutionSubmitRequest request) {
+    private void callExecutor(ExecutionSubmitRequest request) {
         URI uri = buildJobExecutorUri(
                 request.ipAddress(),
                 request.portNumber(),
@@ -435,16 +422,15 @@ public class JobExecutorService {
                 executionId,
                 server.getServerName());
 
-        dispatchNextForServer(server);
+        dispatchNextPendingExecution(server);
     }
 
     /**
      * Called when an Executor server becomes available after the scheduler already started.
      * It does not recalculate ranges.
      * It only tries to give this server the next pending execution id from the global queue.
-     *
      * no call dispatchJobsToServers(...) cus we not recalculate ranges.
-     * It only calls:dispatchNextForServer(server)
+     * It only calls:dispatchNextPendingExecution(server)
      * @param serverPort executor server name
      */
     public void handleExecutorAvailable(Integer serverPort) {
@@ -460,10 +446,10 @@ public class JobExecutorService {
 
         JobServerDetails server = serverService.getByPortNumber(serverPort);
 
-        List<JobServerDetails> freeServers =
+        List<JobServerDetails> notBusyServers =
                 auditService.filterOutProcessingServers(List.of(server));
 
-        if (freeServers.isEmpty()) {
+        if (notBusyServers.isEmpty()) {
             logger.info("Executor port={} server={} notified available, but it is still busy based on audit status",
                     serverPort,
                     server.getServerName());
@@ -474,7 +460,7 @@ public class JobExecutorService {
                 serverPort,
                 server.getServerName());
 
-        dispatchNextForServer(server);
+        dispatchNextPendingExecution(server);
     }
 
     /**
